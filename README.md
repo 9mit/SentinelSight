@@ -1,4 +1,8 @@
 # SentinelSight 👁️
+<img width="1885" height="969" alt="Screenshot 2026-01-13 200553" src="https://github.com/user-attachments/assets/888ac453-6120-40d2-afab-6e82db1475e4" />
+<img width="1603" height="826" alt="Screenshot 2026-01-13 200608" src="https://github.com/user-attachments/assets/b027da9d-d01c-4653-a059-cc216ef5638a" />
+<img width="1604" height="642" alt="Screenshot 2026-01-13 200626" src="https://github.com/user-attachments/assets/69266111-7e5e-43c2-a439-29448a79ad9e" />
+<img width="1121" height="610" alt="Screenshot 2026-01-13 200648" src="https://github.com/user-attachments/assets/7a25e21f-3230-42f6-a99d-d14faeb7f068" />
 
 **A Privacy-First, AI-Powered Video Analytics Platform**
 
@@ -96,8 +100,6 @@ This project is hardened for security:
 ## 📚 API Documentation
 
 The backend exposes a full REST API.
-API Docs (Swagger UI): **[http://localhost:8000/docs](http://localhost:8000/docs)**
-
 ---
 
 ## 🤝 Contributing
