@@ -1,0 +1,29 @@
+# Simplified requirements for Docker build
+# Core backend
+fastapi==0.109.0
+uvicorn[standard]==0.27.0
+pydantic==2.5.3
+
+# Database
+sqlalchemy==2.0.25
+
+# Video Processing - headless version for Docker
+opencv-python-headless==4.9.0.80
+
+# AI/ML - install PyTorch CPU-only version (much smaller)
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.1.0+cpu
+torchvision==0.16.0+cpu
+
+# YOLOv8
+ultralytics==8.1.11
+
+# Other dependencies
+numpy==1.26.3
+Pillow==10.2.0
+shapely==2.0.2
+python-multipart==0.0.6
+aiofiles==23.2.1
+
+# Frontend (minimal - only what backend needs)
+requests==2.31.0

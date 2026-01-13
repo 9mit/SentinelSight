@@ -1,0 +1,31 @@
+# Backend Core
+fastapi==0.109.0
+uvicorn[standard]==0.27.0
+pydantic==2.5.3
+pydantic-settings==2.1.0
+
+# Database
+sqlalchemy==2.0.25
+
+# Video Processing
+opencv-python==4.9.0.80
+opencv-python-headless==4.9.0.80
+
+# AI/ML
+ultralytics==8.1.11
+torch>=2.1.0
+torchvision>=0.16.0
+numpy==1.26.3
+Pillow==10.2.0
+
+# Geometry
+shapely==2.0.2
+
+# Frontend
+streamlit==1.30.0
+requests==2.31.0
+
+# Utilities
+python-multipart==0.0.6
+python-dotenv==1.0.0
+aiofiles==23.2.1

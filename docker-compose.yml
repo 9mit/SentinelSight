@@ -1,0 +1,46 @@
+version: '3.8'
+
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: sentinelsight-backend
+    ports:
+      - "127.0.0.1:8000:8000" # Only accessible from localhost (secure)
+    volumes:
+      - ./data:/app/data
+      - ./snapshots:/app/snapshots
+      - ./demo:/app/demo
+    environment:
+      - DATABASE_URL=sqlite:////app/data/sentinelsight.db
+      - PROCESSING_FPS=5
+      - CONFIDENCE_THRESHOLD=0.5
+      - LOITERING_THRESHOLD=10
+      - LOG_LEVEL=INFO
+    restart: unless-stopped
+    networks:
+      - sentinelsight-network
+
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+    container_name: sentinelsight-frontend
+    ports:
+      - "127.0.0.1:8501:8501" # Only accessible from localhost (secure)
+    environment:
+      - BACKEND_URL=http://backend:8000
+    depends_on:
+      - backend
+    restart: unless-stopped
+    networks:
+      - sentinelsight-network
+
+networks:
+  sentinelsight-network:
+    driver: bridge
+
+volumes:
+  data:
+  snapshots:
