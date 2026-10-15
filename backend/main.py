@@ -11,7 +11,7 @@ import cv2
 import uvicorn
 
 from backend.database import init_db, get_db
-from backend.models import Camera, Event
+from backend.models import Camera, Event, utcnow
 from backend.video_ingestion import VideoIngestionManager
 from backend.ai_inference import get_inference_engine
 from backend.rules_engine import (
@@ -45,6 +45,7 @@ class SentinelSightCore:
         self.trackers: Dict[int, SimpleTracker] = {}
         self.intrusion_detectors: Dict[int, IntrusionDetector] = {}
         self.loitering_detectors: Dict[int, LoiteringDetector] = {}
+        self._last_status_update: Dict[int, float] = {}
         
         self.is_running = False
         self.processing_thread = None
@@ -164,15 +165,15 @@ class SentinelSightCore:
                 # Process each camera
                 for camera_id, handler in list(self.video_manager.handlers.items()):
                     try:
+                        # Update camera status in database (always, even if no frame)
+                        status = handler.get_status()
+                        self._update_camera_status(camera_id, status)
+                        
                         # Get latest frame
                         frame = handler.get_latest_frame()
                         
                         if frame is None:
                             continue
-                        
-                        # Update camera status in database
-                        status = handler.get_status()
-                        self._update_camera_status(camera_id, status)
                         
                         # Run AI inference
                         detections = self.inference_engine.detect(frame)
@@ -214,25 +215,31 @@ class SentinelSightCore:
         logger.info("Processing loop ended")
     
     def _update_camera_status(self, camera_id: int, status: Dict):
-        """Update camera status in database."""
+        """Update camera status in database (throttled to avoid SQLite write contention)."""
+        now = time.time()
+        last_time = self._last_status_update.get(camera_id, 0.0)
+        should_update = (now - last_time >= 2.0)
+        
         try:
             with get_db() as db:
                 camera = db.query(Camera).filter(Camera.id == camera_id).first()
                 if camera:
                     new_status = "online" if status['online'] else "offline"
-                    if camera.status != new_status:
-                        logger.info(f"Camera {camera_id} status: {camera.status} -> {new_status}")
-                    camera.status = new_status
-                    camera.fps = status['fps']
-                    camera.last_frame_time = status['last_frame_time']
-                    db.commit()
+                    status_changed = (camera.status != new_status)
+                    if status_changed or should_update:
+                        if status_changed:
+                            logger.info(f"Camera {camera_id} status: {camera.status} -> {new_status}")
+                        camera.status = new_status
+                        camera.fps = status.get('fps', 0.0)
+                        camera.last_frame_time = status.get('last_frame_time')
+                        self._last_status_update[camera_id] = now
         except Exception as e:
             logger.error(f"Failed to update camera {camera_id} status: {e}")
     
     def _handle_intrusion_event(self, camera_id: int, intrusion: Dict, frame, detections):
         """Handle intrusion event."""
         try:
-            # Find the detection for this object
+            # Find the detection for this object, or fallback to tracked data
             detection = None
             for det in detections:
                 center = det.get_center()
@@ -240,16 +247,22 @@ class SentinelSightCore:
                     detection = det
                     break
             
-            if detection is None:
-                return
+            bbox = [int(x) for x in (detection.bbox if detection else intrusion.get('bbox', [0, 0, 0, 0]))]
+            confidence = float(detection.confidence if detection else intrusion.get('confidence', 0.9))
             
+            # Annotate frame if detection is available, otherwise save raw frame
+            saved_frame = frame
+            if detection:
+                try:
+                    saved_frame = self.inference_engine.annotate_frame(frame, [detection])
+                except Exception:
+                    saved_frame = frame
+
             # Save snapshot
-            snapshot_path = save_snapshot(frame, camera_id, "intrusion", datetime.utcnow())
+            snapshot_path = save_snapshot(saved_frame, camera_id, "intrusion", utcnow())
             
             # Create event in database
             with get_db() as db:
-                # Convert numpy types to Python native types for JSON serialization
-                bbox = [int(x) for x in detection.bbox]
                 position = [int(x) for x in intrusion['position']]
                 
                 event = Event(
@@ -257,7 +270,7 @@ class SentinelSightCore:
                     timestamp=intrusion['timestamp'],
                     rule_type="intrusion",
                     object_type=intrusion['object_type'],
-                    confidence=float(detection.confidence),
+                    confidence=confidence,
                     bounding_box=json.dumps(bbox),
                     snapshot_path=snapshot_path,
                     event_metadata=json.dumps({
@@ -276,7 +289,7 @@ class SentinelSightCore:
     def _handle_loitering_event(self, camera_id: int, loitering: Dict, frame, detections):
         """Handle loitering event."""
         try:
-            # Find the detection for this object
+            # Find the detection for this object, or fallback to tracked data
             detection = None
             for det in detections:
                 center = det.get_center()
@@ -284,16 +297,22 @@ class SentinelSightCore:
                     detection = det
                     break
             
-            if detection is None:
-                return
+            bbox = [int(x) for x in (detection.bbox if detection else loitering.get('bbox', [0, 0, 0, 0]))]
+            confidence = float(detection.confidence if detection else loitering.get('confidence', 0.9))
             
+            # Annotate frame if detection is available
+            saved_frame = frame
+            if detection:
+                try:
+                    saved_frame = self.inference_engine.annotate_frame(frame, [detection])
+                except Exception:
+                    saved_frame = frame
+
             # Save snapshot
-            snapshot_path = save_snapshot(frame, camera_id, "loitering", datetime.utcnow())
+            snapshot_path = save_snapshot(saved_frame, camera_id, "loitering", utcnow())
             
             # Create event in database
             with get_db() as db:
-                # Convert numpy types to Python native types for JSON serialization
-                bbox = [int(x) for x in detection.bbox]
                 position = [int(x) for x in loitering['position']]
                 
                 event = Event(
@@ -301,7 +320,7 @@ class SentinelSightCore:
                     timestamp=loitering['timestamp'],
                     rule_type="loitering",
                     object_type=loitering['object_type'],
-                    confidence=float(detection.confidence),
+                    confidence=confidence,
                     bounding_box=json.dumps(bbox),
                     snapshot_path=snapshot_path,
                     event_metadata=json.dumps({

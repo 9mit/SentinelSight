@@ -1,8 +1,7 @@
 """Rules engine for intrusion and loitering detection."""
 
-import json
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import List, Dict, Optional, Tuple
 from pathlib import Path
 import cv2
@@ -12,6 +11,7 @@ from collections import defaultdict
 
 from backend.config import LOITERING_TIME_THRESHOLD, SNAPSHOTS_DIR
 from backend.ai_inference import Detection
+from backend.models import utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -36,17 +36,28 @@ class Zone:
         
         # Create shapely polygon
         if zone_type == "rectangle" and len(coordinates) == 2:
-            # Convert rectangle (top-left, bottom-right) to polygon
+            # Convert rectangle (top-left, bottom-right) to 4-corner polygon
             x1, y1 = coordinates[0]
             x2, y2 = coordinates[1]
-            self.polygon = Polygon([(x1, y1), (x2, y1), (x2, y2), (x1, y2)])
-        else:
+            min_x, max_x = min(x1, x2), max(x1, x2)
+            min_y, max_y = min(y1, y2), max(y1, y2)
+            self.coordinates = [(min_x, min_y), (max_x, min_y), (max_x, max_y), (min_x, max_y)]
+            self.polygon = Polygon(self.coordinates)
+        elif len(coordinates) >= 3:
             # Create polygon from coordinates
-            self.polygon = Polygon(coordinates)
+            try:
+                self.polygon = Polygon(coordinates)
+            except Exception:
+                self.polygon = Polygon()
+        else:
+            self.polygon = Polygon()
     
     def contains_point(self, point: Tuple[int, int]) -> bool:
         """Check if a point is inside the zone."""
-        return self.polygon.contains(Point(point))
+        if self.polygon.is_empty or not self.polygon.is_valid:
+            return False
+        pt = Point(point)
+        return self.polygon.covers(pt) or self.polygon.contains(pt)
     
     def contains_detection(self, detection: Detection) -> bool:
         """Check if a detection's center is inside the zone."""
@@ -80,38 +91,60 @@ class TrackedObject:
         """Initialize tracked object."""
         self.obj_id = obj_id
         self.class_name = detection.class_name
-        self.first_seen = datetime.utcnow()
-        self.last_seen = datetime.utcnow()
+        self.first_seen = utcnow()
+        self.last_seen = utcnow()
         self.positions = [detection.get_center()]
-        self.in_zone_since: Optional[datetime] = None
-        self.zone_id: Optional[str] = None
+        self.last_bbox = list(detection.bbox)
+        self.last_confidence = float(detection.confidence)
+        self.zones_in_time: Dict[str, datetime] = {}
+    
+    @property
+    def in_zone_since(self) -> Optional[datetime]:
+        """Backward-compatible earliest zone entry time."""
+        if not self.zones_in_time:
+            return None
+        return min(self.zones_in_time.values())
+    
+    @property
+    def zone_id(self) -> Optional[str]:
+        """Backward-compatible active zone ID."""
+        if not self.zones_in_time:
+            return None
+        return next(iter(self.zones_in_time))
     
     def update(self, detection: Detection):
         """Update object with new detection."""
-        self.last_seen = datetime.utcnow()
+        self.last_seen = utcnow()
         self.positions.append(detection.get_center())
+        if len(self.positions) > 100:
+            self.positions = self.positions[-100:]
+        self.last_bbox = list(detection.bbox)
+        self.last_confidence = float(detection.confidence)
+        self.class_name = detection.class_name
     
     def update_zone_status(self, in_zone: bool, zone_id: Optional[str] = None):
-        """Update object zone status."""
+        """Update object zone status per zone."""
+        if not zone_id:
+            return
         if in_zone:
-            if self.zone_id != zone_id or self.in_zone_since is None:
-                # Entering new zone or first time in zone
-                self.in_zone_since = datetime.utcnow()
-                self.zone_id = zone_id
+            if zone_id not in self.zones_in_time:
+                self.zones_in_time[zone_id] = utcnow()
         else:
-            # No longer in zone
-            self.in_zone_since = None
-            self.zone_id = None
+            self.zones_in_time.pop(zone_id, None)
     
-    def time_in_zone(self) -> float:
-        """Get time spent in current zone (in seconds)."""
-        if self.in_zone_since is None:
+    def time_in_zone(self, zone_id: Optional[str] = None) -> float:
+        """Get time spent in specified zone (or any zone) in seconds."""
+        if zone_id is not None:
+            if zone_id not in self.zones_in_time:
+                return 0.0
+            return (utcnow() - self.zones_in_time[zone_id]).total_seconds()
+        if not self.zones_in_time:
             return 0.0
-        return (datetime.utcnow() - self.in_zone_since).total_seconds()
+        return max((utcnow() - t).total_seconds() for t in self.zones_in_time.values())
     
     def is_stale(self, max_age_seconds: float = 5.0) -> bool:
         """Check if object hasn't been seen recently."""
-        age = (datetime.utcnow() - self.last_seen).total_seconds()
+        age = (utcnow() - self.last_seen).total_seconds()
         return age > max_age_seconds
 
 
@@ -164,6 +197,10 @@ class SimpleTracker:
                 
                 for obj_idx, obj_id in enumerate(object_ids):
                     if obj_id in matched_objects:
+                        continue
+                    
+                    # Ensure matching only the same object class
+                    if self.tracked_objects[obj_id].class_name != detections[det_idx].class_name:
                         continue
                     
                     obj_center = object_centers[obj_idx]
@@ -228,7 +265,9 @@ class IntrusionDetector:
                         'zone_name': zone.name,
                         'object_type': obj.class_name,
                         'position': current_pos,
-                        'timestamp': datetime.utcnow()
+                        'bbox': list(getattr(obj, 'last_bbox', [0, 0, 0, 0])),
+                        'confidence': float(getattr(obj, 'last_confidence', 0.9)),
+                        'timestamp': utcnow()
                     })
                     logger.info(f"Intrusion detected: {obj.class_name} entered {zone.name}")
                 
@@ -281,7 +320,7 @@ class LoiteringDetector:
                     obj.update_zone_status(in_zone=True, zone_id=zone.zone_id)
                     
                     # Check if loitering threshold exceeded
-                    time_in_zone = obj.time_in_zone()
+                    time_in_zone = obj.time_in_zone(zone.zone_id)
                     already_alerted = self.alerted_objects[obj_id].get(zone.zone_id, False)
                     
                     if time_in_zone >= self.threshold_seconds and not already_alerted:
@@ -292,15 +331,18 @@ class LoiteringDetector:
                             'zone_name': zone.name,
                             'object_type': obj.class_name,
                             'position': current_pos,
+                            'bbox': list(getattr(obj, 'last_bbox', [0, 0, 0, 0])),
+                            'confidence': float(getattr(obj, 'last_confidence', 0.9)),
                             'duration': time_in_zone,
-                            'timestamp': datetime.utcnow()
+                            'timestamp': utcnow()
                         })
                         logger.info(f"Loitering detected: {obj.class_name} in {zone.name} for {time_in_zone:.1f}s")
                         
                         # Mark as alerted
                         self.alerted_objects[obj_id][zone.zone_id] = True
                 else:
-                    # Object left zone, reset alert
+                    # Object left zone, update tracking and reset alert
+                    obj.update_zone_status(in_zone=False, zone_id=zone.zone_id)
                     if obj_id in self.alerted_objects and zone.zone_id in self.alerted_objects[obj_id]:
                         del self.alerted_objects[obj_id][zone.zone_id]
         
@@ -326,19 +368,27 @@ def save_snapshot(frame: np.ndarray, camera_id: int, event_type: str, timestamp:
     Returns:
         Path to saved snapshot
     """
+    if frame is None or frame.size == 0:
+        return ""
+
     # Create camera-specific directory
     camera_dir = SNAPSHOTS_DIR / f"camera_{camera_id}"
-    camera_dir.mkdir(exist_ok=True)
+    camera_dir.mkdir(parents=True, exist_ok=True)
     
     # Generate filename
     filename = f"{event_type}_{timestamp.strftime('%Y%m%d_%H%M%S_%f')}.jpg"
     filepath = camera_dir / filename
     
     # Save image
-    cv2.imwrite(str(filepath), frame)
+    success = cv2.imwrite(str(filepath), frame)
+    if not success:
+        logger.warning(f"Failed to save snapshot: {filepath}")
     
-    # Return relative path
-    return str(filepath.relative_to(SNAPSHOTS_DIR.parent))
+    # Return relative POSIX path (forward slashes)
+    try:
+        return filepath.relative_to(SNAPSHOTS_DIR.parent).as_posix()
+    except Exception:
+        return f"snapshots/camera_{camera_id}/{filename}"
 
 
 def draw_zones_on_frame(frame: np.ndarray, zones: List[Zone]) -> np.ndarray:
@@ -355,20 +405,24 @@ def draw_zones_on_frame(frame: np.ndarray, zones: List[Zone]) -> np.ndarray:
     annotated = frame.copy()
     
     for zone in zones:
+        coords = zone.coordinates
+        if len(coords) < 3:
+            continue
+
         # Draw polygon
-        pts = np.array(zone.coordinates, np.int32)
+        pts = np.array(coords, np.int32)
         pts = pts.reshape((-1, 1, 2))
         
         # Draw filled polygon with transparency
         overlay = annotated.copy()
-        cv2.fillPoly(overlay, [pts], (0, 0, 255, 50))
+        cv2.fillPoly(overlay, [pts], (0, 0, 255))
         cv2.addWeighted(overlay, 0.3, annotated, 0.7, 0, annotated)
         
         # Draw outline
         cv2.polylines(annotated, [pts], True, (0, 0, 255), 2)
         
         # Draw label
-        centroid = np.mean(zone.coordinates, axis=0).astype(int)
+        centroid = np.mean(coords, axis=0).astype(int)
         cv2.putText(
             annotated,
             zone.name,

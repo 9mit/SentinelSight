@@ -3,10 +3,17 @@
 import logging
 from typing import List, Dict, Optional, Tuple
 import numpy as np
-from ultralytics import YOLO
-import torch
 
-from backend.config import YOLO_MODEL_PATH, CONFIDENCE_THRESHOLD, DETECT_CLASSES
+try:
+    from ultralytics import YOLO
+    import torch
+    HAS_YOLO = True
+except ImportError:
+    YOLO = None
+    torch = None
+    HAS_YOLO = False
+
+from backend.config import YOLO_MODEL_PATH, CONFIDENCE_THRESHOLD, DETECT_CLASSES, DEVICE
 
 logger = logging.getLogger(__name__)
 
@@ -52,27 +59,43 @@ class AIInferenceEngine:
         Args:
             model_path: Path to YOLOv8 model file
             confidence_threshold: Minimum confidence for detections
-            device: Device to run inference on ('cpu', 'cuda', or None for auto)
+            device: Device to run inference on ('cpu', 'cuda', or None for config/auto)
         """
         self.model_path = model_path
         self.confidence_threshold = confidence_threshold
         
-        # Determine device
+        # Determine device: explicit arg > config > auto-detect
         if device is None:
-            self.device = 'cuda' if torch.cuda.is_available() else 'cpu'
+            if DEVICE and DEVICE != 'auto':
+                self.device = DEVICE
+            else:
+                self.device = 'cuda' if (torch and torch.cuda.is_available()) else 'cpu'
         else:
             self.device = device
         
         logger.info(f"Initializing YOLOv8 model: {model_path}")
         logger.info(f"Using device: {self.device}")
         
+        if not HAS_YOLO:
+            import os
+            if os.getenv("MOCK_INFERENCE", "0").lower() in ("1", "true", "yes"):
+                logger.info("Initializing AIInferenceEngine in MOCK mode for testing")
+                self.model = None
+                return
+            logger.warning(
+                "YOLO and PyTorch are not installed. AI inference will be disabled. "
+                "Install with: pip install ultralytics torch"
+            )
+            self.model = None
+            return
+        
         try:
             # Load YOLOv8 model
             self.model = YOLO(model_path)
             
             # Move model to device
-            if self.device == 'cuda':
-                self.model.to('cuda')
+            if self.device != 'cpu':
+                self.model.to(self.device)
             
             logger.info("YOLOv8 model loaded successfully")
             
@@ -98,6 +121,12 @@ class AIInferenceEngine:
         if classes_filter is None:
             classes_filter = list(DETECT_CLASSES.keys())
         
+        if not HAS_YOLO or self.model is None:
+            import os
+            if os.getenv("MOCK_INFERENCE", "0").lower() in ("1", "true", "yes"):
+                return self._mock_detect(frame, classes_filter)
+            return []
+
         try:
             # Run inference
             results = self.model.predict(
@@ -116,31 +145,24 @@ class AIInferenceEngine:
                 
                 if result.boxes is not None and len(result.boxes) > 0:
                     boxes = result.boxes
+                    xyxy_arr = boxes.xyxy.cpu().numpy().astype(int)
+                    cls_arr = boxes.cls.cpu().numpy().astype(int)
+                    conf_arr = boxes.conf.cpu().numpy().astype(float)
                     
                     for i in range(len(boxes)):
-                        # Get bounding box coordinates (xyxy format)
-                        xyxy = boxes.xyxy[i].cpu().numpy().astype(int)
-                        x1, y1, x2, y2 = xyxy
-                        
-                        # Convert to xywh format
-                        x, y, w, h = x1, y1, x2 - x1, y2 - y1
-                        
-                        # Get class and confidence
-                        class_id = int(boxes.cls[i].item())
-                        confidence = float(boxes.conf[i].item())
-                        
-                        # Get class name
+                        x1, y1, x2, y2 = xyxy_arr[i]
+                        x, y, w, h = int(x1), int(y1), int(x2 - x1), int(y2 - y1)
+                        class_id = int(cls_arr[i])
+                        confidence = float(conf_arr[i])
                         class_name = DETECT_CLASSES.get(class_id, f"class_{class_id}")
                         
-                        # Create detection object
                         detection = Detection(
                             class_id=class_id,
                             class_name=class_name,
                             confidence=confidence,
                             bbox=(x, y, w, h),
-                            bbox_xyxy=(x1, y1, x2, y2)
+                            bbox_xyxy=(int(x1), int(y1), int(x2), int(y2))
                         )
-                        
                         detections.append(detection)
             
             return detections
@@ -174,6 +196,23 @@ class AIInferenceEngine:
         # Vehicle classes: bicycle, car, motorcycle, bus, truck
         vehicle_classes = [1, 2, 3, 5, 7]
         return self.detect(frame, classes_filter=vehicle_classes)
+
+    def _mock_detect(self, frame: np.ndarray, classes_filter: Optional[List[int]] = None) -> List[Detection]:
+        """Generate mock detections for automated testing without YOLO weights."""
+        h, w = frame.shape[:2]
+        cx, cy = w // 2, h // 2
+        bw, bh = min(100, max(20, w // 4)), min(150, max(30, h // 3))
+        x1, y1 = max(0, cx - bw // 2), max(0, cy - bh // 2)
+        x2, y2 = min(w, x1 + bw), min(h, y1 + bh)
+        return [
+            Detection(
+                class_id=0,
+                class_name="person",
+                confidence=0.92,
+                bbox=(int(x1), int(y1), int(x2 - x1), int(y2 - y1)),
+                bbox_xyxy=(int(x1), int(y1), int(x2), int(y2))
+            )
+        ]
     
     def annotate_frame(self, frame: np.ndarray, detections: List[Detection]) -> np.ndarray:
         """
@@ -229,13 +268,18 @@ class AIInferenceEngine:
         return annotated
 
 
-# Global inference engine instance (singleton pattern)
+import threading
+
+# Global inference engine instance (singleton pattern with thread safety)
 _inference_engine: Optional[AIInferenceEngine] = None
+_engine_lock = threading.Lock()
 
 
 def get_inference_engine() -> AIInferenceEngine:
     """Get the global inference engine instance (singleton)."""
     global _inference_engine
     if _inference_engine is None:
-        _inference_engine = AIInferenceEngine()
+        with _engine_lock:
+            if _inference_engine is None:
+                _inference_engine = AIInferenceEngine()
     return _inference_engine

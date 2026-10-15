@@ -4,6 +4,7 @@ import streamlit as st
 import pandas as pd
 from datetime import datetime, timedelta
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -26,6 +27,11 @@ if 'api' not in st.session_state:
 
 api = st.session_state.api
 
+# Flash messages
+if st.session_state.get('flash_success'):
+    st.success(st.session_state.flash_success)
+    st.session_state.flash_success = None
+
 # Custom CSS
 st.markdown("""
 <style>
@@ -37,12 +43,14 @@ st.markdown("""
     }
     .metric-card {
         background-color: #f0f2f6;
+        color: #1e1e1e;
         padding: 1rem;
         border-radius: 0.5rem;
         border-left: 4px solid #1f77b4;
     }
     .camera-card {
         background-color: #ffffff;
+        color: #1e1e1e;
         padding: 1rem;
         border-radius: 0.5rem;
         border: 1px solid #e0e0e0;
@@ -56,13 +64,20 @@ st.markdown("""
         color: #dc3545;
         font-weight: bold;
     }
-    .event-intrusion {
+    .event-intrusion, .camera-card.event-intrusion {
         background-color: #fff3cd;
         border-left: 4px solid #ffc107;
+        color: #1e1e1e;
     }
-    .event-loitering {
+    .event-loitering, .camera-card.event-loitering {
         background-color: #f8d7da;
         border-left: 4px solid #dc3545;
+        color: #1e1e1e;
+    }
+    @media (max-width: 768px) {
+        .main-header {
+            font-size: 1.8rem;
+        }
     }
 </style>
 """, unsafe_allow_html=True)
@@ -127,7 +142,7 @@ if page == "📊 Dashboard":
             camera_df['status'] = camera_df['status'].apply(
                 lambda x: f'🟢 {x}' if x == 'online' else f'🔴 {x}'
             )
-            camera_df['fps'] = camera_df['fps'].round(2)
+            camera_df['fps'] = camera_df['fps'].fillna(0).round(2)
             
             st.dataframe(
                 camera_df[['id', 'name', 'status', 'fps', 'last_frame_time']],
@@ -144,7 +159,7 @@ if page == "📊 Dashboard":
         
         events_response = api.list_events(limit=10)
         
-        if events_response['total'] > 0:
+        if events_response.get('events'):
             for event in events_response['events']:
                 rule_class = f"event-{event['rule_type']}"
                 icon = "⚠️" if event['rule_type'] == 'intrusion' else "⏱️"
@@ -153,7 +168,7 @@ if page == "📊 Dashboard":
                     st.markdown(f"""
                     <div class="camera-card {rule_class}">
                         <strong>{icon} {event['rule_type'].upper()}</strong> - Camera {event['camera_id']}<br>
-                        <small>Object: {event['object_type']} | Confidence: {event['confidence']:.2%} | 
+                        <small>Object: {event['object_type']} | Confidence: {f"{event['confidence']:.2%}" if event.get('confidence') is not None else 'N/A'} | 
                         Time: {event['timestamp']}</small>
                     </div>
                     """, unsafe_allow_html=True)
@@ -214,6 +229,11 @@ elif page == "📹 Cameras":
                     try:
                         # Parse zones
                         zones = json.loads(zones_json) if zones_json.strip() else []
+                        if isinstance(zones, dict):
+                            zones = [zones]
+                        if not isinstance(zones, list):
+                            st.error("Zones must be a JSON array (list) of zone objects.")
+                            st.stop()
                         
                         # Create camera
                         camera = api.create_camera(
@@ -223,8 +243,7 @@ elif page == "📹 Cameras":
                             zones=zones
                         )
                         
-                        st.success(f"✅ Camera '{cam_name}' added successfully! (ID: {camera['id']})")
-                        st.balloons()
+                        st.session_state.flash_success = f"✅ Camera '{cam_name}' added successfully! (ID: {camera['id']})"
                         st.rerun()
                         
                     except json.JSONDecodeError:
@@ -235,7 +254,7 @@ elif page == "📹 Cameras":
     st.markdown("---")
     
     # Edit camera section
-    if st.session_state.get('editing_camera'):
+    if st.session_state.get('editing_camera') is not None:
         edit_id = st.session_state.editing_camera
         try:
             edit_cam = api.get_camera(edit_id)
@@ -245,24 +264,33 @@ elif page == "📹 Cameras":
                 col1, col2 = st.columns(2)
                 with col1:
                     edit_name = st.text_input("Camera Name", value=edit_cam['name'])
-                    edit_location = st.text_input("Location", value=edit_cam.get('location', ''))
+                    edit_location = st.text_input("Location", value=edit_cam.get('location') or '')
                 with col2:
                     edit_url = st.text_input("RTSP URL", value=edit_cam['rtsp_url'])
                 
-                zones_str = json.dumps(edit_cam.get('zones', []), indent=2)
+                zones_str = json.dumps(edit_cam.get('zones') or [], indent=2)
                 edit_zones = st.text_area("Zones JSON", value=zones_str, height=150)
                 
                 col1, col2 = st.columns(2)
                 with col1:
                     if st.form_submit_button("💾 Save Changes", type="primary"):
-                        try:
-                            zones = json.loads(edit_zones) if edit_zones.strip() else []
-                            api.update_camera(edit_id, name=edit_name, location=edit_location, rtsp_url=edit_url, zones=zones)
-                            st.success("Camera updated!")
-                            st.session_state.editing_camera = None
-                            st.rerun()
-                        except Exception as e:
-                            st.error(f"Failed: {str(e)}")
+                        if not edit_name or not edit_url:
+                            st.error("Camera name and URL are required")
+                            try:
+                                zones = json.loads(edit_zones) if edit_zones.strip() else []
+                                if isinstance(zones, dict):
+                                    zones = [zones]
+                                if not isinstance(zones, list):
+                                    st.error("Zones must be a JSON array (list) of zone objects.")
+                                    st.stop()
+                                api.update_camera(edit_id, name=edit_name, location=edit_location, rtsp_url=edit_url, zones=zones)
+                                st.session_state.flash_success = "✅ Camera updated successfully!"
+                                st.session_state.editing_camera = None
+                                st.rerun()
+                            except json.JSONDecodeError:
+                                st.error("Invalid JSON format for zones")
+                            except Exception as e:
+                                st.error(f"Failed: {str(e)}")
                 with col2:
                     if st.form_submit_button("❌ Cancel"):
                         st.session_state.editing_camera = None
@@ -294,8 +322,8 @@ elif page == "📹 Cameras":
                             <p><strong>Location:</strong> {camera.get('location', 'N/A')}</p>
                             <p><strong>URL:</strong> <code>{camera['rtsp_url']}</code></p>
                             <p><strong>Status:</strong> <span class="{status_class}">{camera['status']}</span></p>
-                            <p><strong>FPS:</strong> {camera['fps']:.2f}</p>
-                            <p><strong>Zones:</strong> {len(camera.get('zones', []))} configured</p>
+                            <p><strong>FPS:</strong> {(camera.get('fps') or 0):.2f}</p>
+                            <p><strong>Zones:</strong> {len(camera.get('zones') or [])} configured</p>
                         </div>
                         """, unsafe_allow_html=True)
                     
@@ -308,7 +336,7 @@ elif page == "📹 Cameras":
                         if st.button("🗑️ Delete", key=f"del_{camera['id']}"):
                             try:
                                 api.delete_camera(camera['id'])
-                                st.success(f"Deleted camera '{camera['name']}'")
+                                st.session_state.flash_success = f"✅ Deleted camera '{camera['name']}'"
                                 st.rerun()
                             except Exception as e:
                                 st.error(f"Failed to delete: {str(e)}")
@@ -336,7 +364,7 @@ elif page == "🚨 Events":
                 camera_options.update({f"{c['name']} (ID: {c['id']})": c['id'] for c in cameras})
                 selected_camera = st.selectbox("Camera", options=list(camera_options.keys()))
                 camera_id_filter = camera_options[selected_camera]
-            except:
+            except Exception:
                 camera_id_filter = None
         
         with col2:
@@ -356,6 +384,12 @@ elif page == "🚨 Events":
     with col1:
         page_size = st.selectbox("Events per page", [10, 25, 50, 100], index=1)
     
+    # Build a key from current filters to detect changes
+    current_filter_key = f"{camera_id_filter}_{rule_filter}_{from_date}_{to_date}_{page_size}"
+    if st.session_state.get('last_filter_key') != current_filter_key:
+        st.session_state.event_offset = 0
+        st.session_state.last_filter_key = current_filter_key
+
     if 'event_offset' not in st.session_state:
         st.session_state.event_offset = 0
     
@@ -385,7 +419,7 @@ elif page == "🚨 Events":
                     col1, col2 = st.columns([3, 1])
                     
                     with col1:
-                        metadata = event.get('metadata', {}) or {}
+                        metadata = event.get('event_metadata', {}) or {}
                         zone_name = metadata.get('zone_name', 'Unknown Zone')
                         
                         st.markdown(f"""
@@ -394,7 +428,7 @@ elif page == "🚨 Events":
                             <p><strong>Camera ID:</strong> {event['camera_id']}</p>
                             <p><strong>Object:</strong> {event['object_type']}</p>
                             <p><strong>Zone:</strong> {zone_name}</p>
-                            <p><strong>Confidence:</strong> {event['confidence']:.2%}</p>
+                            <p><strong>Confidence:</strong> {f"{event['confidence']:.2%}" if event.get('confidence') is not None else 'N/A'}</p>
                             <p><strong>Time:</strong> {event['timestamp']}</p>
                         </div>
                         """, unsafe_allow_html=True)
@@ -422,7 +456,7 @@ elif page == "🚨 Events":
             
             with col3:
                 current_page = (st.session_state.event_offset // page_size) + 1
-                total_pages = (total_events + page_size - 1) // page_size
+                total_pages = max(1, (total_events + page_size - 1) // page_size)
                 st.markdown(f"<center>Page {current_page} of {total_pages}</center>", unsafe_allow_html=True)
             
             with col4:
@@ -437,6 +471,10 @@ elif page == "🚨 Events":
         
         else:
             st.info("No events found matching the filters.")
+            if st.session_state.event_offset > 0:
+                if st.button("⏮️ Back to First Page"):
+                    st.session_state.event_offset = 0
+                    st.rerun()
     
     except Exception as e:
         st.error(f"Failed to load events: {str(e)}")
@@ -455,18 +493,26 @@ elif page == "🚨 Events":
                         "Camera ID": event['camera_id'],
                         "Rule Type": event['rule_type'],
                         "Object Type": event['object_type'],
-                        "Confidence": f"{event['confidence']:.2%}",
+                        "Confidence": f"{event['confidence']:.2%}" if event.get('confidence') is not None else 'N/A',
                         "Timestamp": str(event['timestamp']),
                         "Bounding Box": event.get('bounding_box'),
-                        "Metadata": event.get('metadata')
+                        "Metadata": event.get('event_metadata')
                     })
                 
                 with col2:
                     if event.get('snapshot_path'):
                         st.markdown("**Snapshot:**")
                         try:
-                            st.image(event['snapshot_path'], caption=f"Event Snapshot - {event['timestamp']}")
-                        except:
+                            raw_path = event['snapshot_path'] or ''
+                            img_path = raw_path.replace('\\', '/')
+                            if os.path.exists(img_path):
+                                st.image(img_path, caption=f"Event Snapshot - {event['timestamp']}")
+                            elif hasattr(st.session_state, 'api'):
+                                img_url = f"{st.session_state.api.base_url}/{img_path.lstrip('/')}"
+                                st.image(img_url, caption=f"Event Snapshot - {event['timestamp']}")
+                            else:
+                                st.warning("Snapshot file not found")
+                        except Exception:
                             st.warning("Snapshot file not found")
                 
                 if st.button("Close"):
@@ -491,7 +537,7 @@ elif page == "⚙️ Settings":
     
     if st.button("Update API URL"):
         st.session_state.api = SentinelSightAPI(new_url)
-        st.success(f"API URL updated to: {new_url}")
+        st.session_state.flash_success = f"✅ API URL updated to: {new_url}"
         st.rerun()
     
     st.markdown("---")
@@ -499,7 +545,7 @@ elif page == "⚙️ Settings":
     st.subheader("System Information")
     
     try:
-        health = api.health_check()
+        health = st.session_state.api.health_check()
         st.json(health)
     except Exception as e:
         st.error(f"Cannot connect to backend: {str(e)}")

@@ -3,9 +3,13 @@
 import os
 from pathlib import Path
 
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///sentinelsight.db")
+DATABASE_URL = os.getenv(
+    "DATABASE_URL",
+    "sqlite:///data/sentinelsight.db" if Path("data").is_dir() else "sqlite:///sentinelsight.db"
+)
 
-SNAPSHOTS_DIR = Path(os.getenv("SNAPSHOT_DIR", "snapshots"))
+SNAPSHOTS_DIR = Path(os.getenv("SNAPSHOTS_DIR", os.getenv("SNAPSHOT_DIR", "snapshots")))
+SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
 
 DEFAULT_PROCESSING_FPS = int(os.getenv("PROCESSING_FPS", "5"))
 RECONNECT_DELAY_SECONDS = int(os.getenv("RECONNECT_DELAY", "5"))

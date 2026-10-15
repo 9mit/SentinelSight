@@ -12,6 +12,9 @@ RUN pip install --no-cache-dir streamlit requests pandas
 # Copy frontend code
 COPY frontend/ ./frontend/
 
+# Create directories
+RUN mkdir -p /app/snapshots
+
 # Expose Streamlit port
 EXPOSE 8501
 

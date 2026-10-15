@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 class SentinelSightAPI:
     """Client for SentinelSight REST API."""
     
-    def __init__(self, base_url: str = None):
+    def __init__(self, base_url: Optional[str] = None):
         """
         Initialize API client.
         
@@ -23,14 +23,34 @@ class SentinelSightAPI:
             # Use environment variable if available (Docker), otherwise localhost
             base_url = os.getenv("BACKEND_URL", "http://localhost:8000")
         self.base_url = base_url.rstrip('/')
+        self.session = requests.Session()
     
     def _request(self, method: str, endpoint: str, **kwargs) -> Any:
         """Make HTTP request to API."""
         url = f"{self.base_url}{endpoint}"
+        if 'timeout' not in kwargs and not hasattr(self.session, 'app'):
+            kwargs['timeout'] = 15
         try:
-            response = requests.request(method, url, **kwargs)
+            response = self.session.request(method, url, **kwargs)
             response.raise_for_status()
             return response.json()
+        except requests.exceptions.ConnectionError:
+            logger.error(f"Cannot connect to backend at {url}")
+            raise ConnectionError(f"Cannot connect to backend server at {self.base_url}. Is it running?")
+        except requests.exceptions.Timeout:
+            logger.error(f"Request timed out: {url}")
+            raise TimeoutError(f"Backend request timed out after 15 seconds")
+        except requests.exceptions.HTTPError as e:
+            # Try to extract detailed error from FastAPI
+            try:
+                detail = e.response.json().get('detail', str(e))
+            except Exception:
+                detail = str(e)
+            logger.error(f"API error: {detail}")
+            raise RuntimeError(f"API error: {detail}")
+        except requests.exceptions.JSONDecodeError:
+            logger.error(f"Invalid response from backend: {url}")
+            raise RuntimeError("Backend returned an invalid response")
         except requests.exceptions.RequestException as e:
             logger.error(f"API request failed: {e}")
             raise

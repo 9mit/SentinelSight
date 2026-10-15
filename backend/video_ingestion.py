@@ -10,6 +10,7 @@ from typing import Optional, Dict
 import numpy as np
 
 from backend.config import DEFAULT_PROCESSING_FPS, RECONNECT_DELAY_SECONDS, MAX_RECONNECT_ATTEMPTS
+from backend.models import utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -90,7 +91,7 @@ class RTSPStreamHandler:
         while not self.frame_buffer.empty():
             try:
                 frame = self.frame_buffer.get_nowait()
-            except:
+            except Exception:
                 break
         return frame
     
@@ -114,15 +115,19 @@ class RTSPStreamHandler:
             True if connection successful, False otherwise
         """
         try:
-            # Handle local file paths with file:// prefix
-            url = self.stream_url
+            # Handle local file paths with file:// prefix or regular paths
+            url = self.stream_url.strip()
             if url.startswith("file://"):
                 url = url[7:]  # Remove file:// prefix
+                # On Windows, file:///C:/path leaves /C:/path which fails in OpenCV
+                if len(url) >= 3 and url[0] == '/' and url[2] == ':':
+                    url = url[1:]
                 logger.info(f"Camera {self.camera_id}: Opening local file: {url}")
             else:
-                logger.info(f"Camera {self.camera_id}: Connecting to RTSP stream: {url}")
+                logger.info(f"Camera {self.camera_id}: Connecting to stream: {url}")
             
-            self.capture = cv2.VideoCapture(url)
+            capture_target = int(url) if url.isdigit() else url
+            self.capture = cv2.VideoCapture(capture_target)
             
             if not self.capture.isOpened():
                 logger.error(f"Camera {self.camera_id}: Failed to open stream")
@@ -152,7 +157,7 @@ class RTSPStreamHandler:
         if self.capture:
             try:
                 self.capture.release()
-            except:
+            except Exception:
                 pass
             self.capture = None
         
@@ -201,7 +206,10 @@ class RTSPStreamHandler:
                 
                 if not ret or frame is None:
                     # Check if stream is a local file (to loop it)
-                    is_local_file = self.stream_url.startswith("file://")
+                    is_local_file = (
+                        self.stream_url.startswith("file://")
+                        or not self.stream_url.startswith(("rtsp://", "http://", "https://", "rtsps://"))
+                    )
                     
                     if is_local_file and self.capture.isOpened():
                         # Loop video: Reset to beginning
@@ -222,7 +230,7 @@ class RTSPStreamHandler:
                 
                 with self._lock:
                     self.frame_count += 1
-                    self.last_frame_time = datetime.utcnow()
+                    self.last_frame_time = utcnow()
                 
                 # Calculate FPS every second
                 if current_time - fps_start_time >= 1.0:
@@ -239,7 +247,7 @@ class RTSPStreamHandler:
                     try:
                         self.frame_buffer.get_nowait()
                         self.frame_buffer.put_nowait(frame.copy())
-                    except:
+                    except Exception:
                         pass
                 
             except Exception as e:
@@ -269,12 +277,16 @@ class VideoIngestionManager:
             processing_fps: Target FPS for frame processing
         """
         with self._lock:
-            if camera_id in self.handlers:
-                logger.warning(f"Camera {camera_id} already exists, stopping old handler")
-                self.remove_camera(camera_id)
-            
-            handler = RTSPStreamHandler(camera_id, stream_url, processing_fps)
-            handler.start()
+            old_handler = self.handlers.pop(camera_id, None)
+        
+        if old_handler:
+            logger.warning(f"Camera {camera_id} already exists, stopping old handler")
+            old_handler.stop()
+        
+        handler = RTSPStreamHandler(camera_id, stream_url, processing_fps)
+        handler.start()
+        
+        with self._lock:
             self.handlers[camera_id] = handler
             logger.info(f"Added camera {camera_id}")
     
@@ -286,10 +298,11 @@ class VideoIngestionManager:
             camera_id: Database ID of the camera
         """
         with self._lock:
-            if camera_id in self.handlers:
-                self.handlers[camera_id].stop()
-                del self.handlers[camera_id]
-                logger.info(f"Removed camera {camera_id}")
+            handler = self.handlers.pop(camera_id, None)
+        
+        if handler:
+            handler.stop()
+            logger.info(f"Removed camera {camera_id}")
     
     def get_handler(self, camera_id: int) -> Optional[RTSPStreamHandler]:
         """Get handler for a specific camera."""
@@ -306,6 +319,9 @@ class VideoIngestionManager:
     def stop_all(self):
         """Stop all camera streams."""
         with self._lock:
-            for camera_id in list(self.handlers.keys()):
-                self.remove_camera(camera_id)
-            logger.info("Stopped all camera streams")
+            handlers_to_stop = list(self.handlers.values())
+            self.handlers.clear()
+        
+        for handler in handlers_to_stop:
+            handler.stop()
+        logger.info("Stopped all camera streams")

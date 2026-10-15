@@ -2,24 +2,53 @@
 
 from fastapi import FastAPI, HTTPException, Depends, Query
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, ConfigDict, field_validator
 from typing import List, Optional, Dict, Any
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from sqlalchemy.orm import Session
 from sqlalchemy import desc, and_
+from contextlib import asynccontextmanager
 import json
 import logging
+import os
 
-from backend.database import get_db_session
-from backend.models import Camera, Event
+from backend.database import get_db_session, init_db
+from backend.models import Camera, Event, utcnow
+from backend.config import SNAPSHOTS_DIR
 
 logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Lifecycle manager to initialize database and manage core processing engine."""
+    init_db()
+    # Attempt to start core engine if not running
+    try:
+        from backend.main import get_core_engine
+        core = get_core_engine()
+        if not core.is_running:
+            core.start()
+    except Exception as e:
+        logger.warning(f"Could not automatically start core engine in lifespan: {e}")
+    yield
+    # Shutdown core engine
+    try:
+        from backend.main import get_core_engine
+        core = get_core_engine()
+        if core.is_running:
+            core.stop()
+    except Exception:
+        pass
+
 
 # Create FastAPI app
 app = FastAPI(
     title="SentinelSight API",
     description="AI-powered video analytics platform API",
-    version="1.0.0"
+    version="1.0.0",
+    lifespan=lifespan
 )
 
 # Add CORS middleware
@@ -30,6 +59,10 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Mount snapshots static directory
+SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/snapshots", StaticFiles(directory=str(SNAPSHOTS_DIR)), name="snapshots")
 
 
 # Pydantic models for request/response
@@ -62,17 +95,26 @@ class CameraResponse(BaseModel):
     """Camera response."""
     id: int
     name: str
-    location: Optional[str]
+    location: Optional[str] = None
     rtsp_url: str
     status: str
-    fps: float
-    last_frame_time: Optional[datetime]
-    zones: Optional[List[Dict]]
+    fps: float = 0.0
+    last_frame_time: Optional[datetime] = None
+    zones: Optional[List[Dict[str, Any]]] = None
     created_at: datetime
     updated_at: datetime
     
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
+
+    @field_validator("zones", mode="before")
+    @classmethod
+    def parse_zones(cls, v):
+        if isinstance(v, str):
+            try:
+                return json.loads(v)
+            except Exception:
+                return []
+        return v or []
 
 
 class EventResponse(BaseModel):
@@ -83,13 +125,32 @@ class EventResponse(BaseModel):
     rule_type: str
     object_type: str
     confidence: float
-    bounding_box: Optional[List[int]]
-    snapshot_path: Optional[str]
-    event_metadata: Optional[Dict]
+    bounding_box: Optional[List[int]] = None
+    snapshot_path: Optional[str] = None
+    event_metadata: Optional[Dict[str, Any]] = None
     created_at: datetime
     
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
+
+    @field_validator("bounding_box", mode="before")
+    @classmethod
+    def parse_bbox(cls, v):
+        if isinstance(v, str):
+            try:
+                return json.loads(v)
+            except Exception:
+                return None
+        return v
+
+    @field_validator("event_metadata", mode="before")
+    @classmethod
+    def parse_metadata(cls, v):
+        if isinstance(v, str):
+            try:
+                return json.loads(v)
+            except Exception:
+                return None
+        return v
 
 
 class EventListResponse(BaseModel):
@@ -120,29 +181,16 @@ class MetricsResponse(BaseModel):
 @app.get("/cameras", response_model=List[CameraResponse])
 def list_cameras(db: Session = Depends(get_db_session)):
     """List all cameras."""
-    cameras = db.query(Camera).all()
-    
-    # Parse zones JSON
-    for camera in cameras:
-        if camera.zones:
-            try:
-                camera.zones = json.loads(camera.zones)
-            except:
-                camera.zones = []
-        else:
-            camera.zones = []
-    
-    return cameras
+    return db.query(Camera).all()
 
 
 @app.post("/cameras", response_model=CameraResponse, status_code=201)
 def create_camera(camera_data: CameraCreate, db: Session = Depends(get_db_session)):
     """Create a new camera."""
-    # Serialize zones to JSON
     zones_json = None
     zones_list = []
     if camera_data.zones:
-        zones_list = [z.dict() for z in camera_data.zones]
+        zones_list = [z.model_dump() for z in camera_data.zones]
         zones_json = json.dumps(zones_list)
     
     camera = Camera(
@@ -165,15 +213,6 @@ def create_camera(camera_data: CameraCreate, db: Session = Depends(get_db_sessio
     except Exception as e:
         logger.warning(f"Could not add camera to core engine: {e}")
     
-    # Parse zones for response
-    if camera.zones:
-        try:
-            camera.zones = json.loads(camera.zones)
-        except:
-            camera.zones = []
-    else:
-        camera.zones = []
-    
     logger.info(f"Created camera: {camera.name} (ID: {camera.id})")
     return camera
 
@@ -182,19 +221,8 @@ def create_camera(camera_data: CameraCreate, db: Session = Depends(get_db_sessio
 def get_camera(camera_id: int, db: Session = Depends(get_db_session)):
     """Get camera by ID."""
     camera = db.query(Camera).filter(Camera.id == camera_id).first()
-    
     if not camera:
         raise HTTPException(status_code=404, detail="Camera not found")
-    
-    # Parse zones JSON
-    if camera.zones:
-        try:
-            camera.zones = json.loads(camera.zones)
-        except:
-            camera.zones = []
-    else:
-        camera.zones = []
-    
     return camera
 
 
@@ -206,7 +234,6 @@ def update_camera(
 ):
     """Update camera."""
     camera = db.query(Camera).filter(Camera.id == camera_id).first()
-    
     if not camera:
         raise HTTPException(status_code=404, detail="Camera not found")
     
@@ -218,9 +245,9 @@ def update_camera(
     if camera_data.rtsp_url is not None:
         camera.rtsp_url = camera_data.rtsp_url
     if camera_data.zones is not None:
-        camera.zones = json.dumps([z.dict() for z in camera_data.zones])
+        camera.zones = json.dumps([z.model_dump() for z in camera_data.zones])
     
-    camera.updated_at = datetime.utcnow()
+    camera.updated_at = utcnow()
     
     db.commit()
     db.refresh(camera)
@@ -233,21 +260,12 @@ def update_camera(
         if camera.zones:
             try:
                 zones_list = json.loads(camera.zones)
-            except:
+            except Exception:
                 pass
         core.add_camera(camera.id, camera.rtsp_url, zones_list)
         logger.info(f"Reloaded camera {camera.id} in core engine")
     except Exception as e:
         logger.warning(f"Could not reload camera in core engine: {e}")
-    
-    # Parse zones for response
-    if camera.zones:
-        try:
-            camera.zones = json.loads(camera.zones)
-        except:
-            camera.zones = []
-    else:
-        camera.zones = []
     
     logger.info(f"Updated camera: {camera.name} (ID: {camera.id})")
     return camera
@@ -257,7 +275,6 @@ def update_camera(
 def delete_camera(camera_id: int, db: Session = Depends(get_db_session)):
     """Delete camera."""
     camera = db.query(Camera).filter(Camera.id == camera_id).first()
-    
     if not camera:
         raise HTTPException(status_code=404, detail="Camera not found")
     
@@ -280,7 +297,6 @@ def delete_camera(camera_id: int, db: Session = Depends(get_db_session)):
 def get_camera_status(camera_id: int, db: Session = Depends(get_db_session)):
     """Get camera status."""
     camera = db.query(Camera).filter(Camera.id == camera_id).first()
-    
     if not camera:
         raise HTTPException(status_code=404, detail="Camera not found")
     
@@ -288,7 +304,7 @@ def get_camera_status(camera_id: int, db: Session = Depends(get_db_session)):
         "id": camera.id,
         "name": camera.name,
         "status": camera.status,
-        "fps": camera.fps,
+        "fps": round(camera.fps or 0.0, 2),
         "last_frame_time": camera.last_frame_time
     }
 
@@ -324,8 +340,12 @@ def list_events(
     if camera_id is not None:
         filters.append(Event.camera_id == camera_id)
     if from_time is not None:
+        if from_time.tzinfo is not None:
+            from_time = from_time.astimezone(timezone.utc).replace(tzinfo=None)
         filters.append(Event.timestamp >= from_time)
     if to_time is not None:
+        if to_time.tzinfo is not None:
+            to_time = to_time.astimezone(timezone.utc).replace(tzinfo=None)
         filters.append(Event.timestamp <= to_time)
     if rule is not None:
         filters.append(Event.rule_type == rule)
@@ -339,20 +359,6 @@ def list_events(
     # Apply ordering and pagination
     events = query.order_by(desc(Event.timestamp)).limit(limit).offset(offset).all()
     
-    # Parse JSON fields
-    for event in events:
-        if event.bounding_box:
-            try:
-                event.bounding_box = json.loads(event.bounding_box)
-            except:
-                event.bounding_box = None
-        
-        if event.event_metadata:
-            try:
-                event.event_metadata = json.loads(event.event_metadata)
-            except:
-                event.event_metadata = None
-    
     return EventListResponse(
         total=total,
         limit=limit,
@@ -365,23 +371,8 @@ def list_events(
 def get_event(event_id: int, db: Session = Depends(get_db_session)):
     """Get event by ID."""
     event = db.query(Event).filter(Event.id == event_id).first()
-    
     if not event:
         raise HTTPException(status_code=404, detail="Event not found")
-    
-    # Parse JSON fields
-    if event.bounding_box:
-        try:
-            event.bounding_box = json.loads(event.bounding_box)
-        except:
-            event.bounding_box = None
-    
-    if event.event_metadata:
-        try:
-            event.event_metadata = json.loads(event.event_metadata)
-        except:
-            event.event_metadata = None
-    
     return event
 
 
@@ -397,7 +388,7 @@ def health_check(db: Session = Depends(get_db_session)):
         status="healthy",
         cameras_online=cameras_online,
         cameras_total=len(cameras),
-        timestamp=datetime.utcnow()
+        timestamp=utcnow()
     )
 
 
@@ -408,9 +399,7 @@ def get_metrics(db: Session = Depends(get_db_session)):
     total_events = db.query(Event).count()
     
     # Events in last hour
-    one_hour_ago = datetime.utcnow().replace(microsecond=0).replace(second=0, minute=0) 
-    from datetime import timedelta
-    one_hour_ago = datetime.utcnow() - timedelta(hours=1)
+    one_hour_ago = utcnow() - timedelta(hours=1)
     events_last_hour = db.query(Event).filter(Event.timestamp >= one_hour_ago).count()
     
     # Camera stats
@@ -420,7 +409,7 @@ def get_metrics(db: Session = Depends(get_db_session)):
             "id": c.id,
             "name": c.name,
             "status": c.status,
-            "fps": round(c.fps, 2),
+            "fps": round(c.fps or 0.0, 2),
             "last_frame_time": c.last_frame_time
         }
         for c in cameras

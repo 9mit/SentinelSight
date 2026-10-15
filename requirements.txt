@@ -8,7 +8,6 @@ pydantic-settings==2.1.0
 sqlalchemy==2.0.25
 
 # Video Processing
-opencv-python==4.9.0.80
 opencv-python-headless==4.9.0.80
 
 # AI/ML
@@ -24,6 +23,7 @@ shapely==2.0.2
 # Frontend
 streamlit==1.30.0
 requests==2.31.0
+pandas>=2.1.0
 
 # Utilities
 python-multipart==0.0.6
